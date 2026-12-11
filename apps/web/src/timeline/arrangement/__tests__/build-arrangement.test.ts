@@ -1,174 +1,185 @@
 import { describe, expect, test } from "bun:test";
+import { buildBeatArrangement, type BeatPoint } from "@/timeline/arrangement";
 import {
-	buildBeatArrangement,
-	type BeatPoint,
-} from "@/timeline/arrangement";
-import { addMediaTime, mediaTime, subMediaTime, TICKS_PER_SECOND } from "@/wasm";
+	addMediaTime,
+	mediaTime,
+	subMediaTime,
+	TICKS_PER_SECOND,
+} from "@/wasm";
 
 const at = (seconds: number) => mediaTime({ ticks: Math.round(seconds * TICKS_PER_SECOND) });
 const secs = (time: number) => Number((time / TICKS_PER_SECOND).toFixed(3));
 
-/** A steady grid: beats every 0.5 s starting at 0, optional accents. */
-function grid({
-	count,
-	stepSeconds = 0.5,
-	startSeconds = 0,
-	accents = {},
-}: {
-	count: number;
-	stepSeconds?: number;
-	startSeconds?: number;
-	accents?: Record<number, number>;
-}): BeatPoint[] {
+/** A steady grid of 0.5 s beats (120 BPM). */
+function grid({ count, stepSeconds = 0.5 }: { count: number; stepSeconds?: number }): BeatPoint[] {
 	return Array.from({ length: count }, (_, index) => ({
-		time: at(startSeconds + index * stepSeconds),
-		accent: accents[index] ?? 1,
+		time: at(index * stepSeconds),
+		accent: 1,
 	}));
 }
 
-const oneSource = [{ id: "a", sourceDuration: at(60) }];
+const clips = ({ count, secondsEach }: { count: number; secondsEach: number }) =>
+	Array.from({ length: count }, (_, index) => ({
+		id: `clip-${index + 1}`,
+		sourceDuration: at(secondsEach),
+	}));
 
-describe("buildBeatArrangement", () => {
-	test("cuts land on beats and the pieces tile the music without gaps", () => {
-		const { pieces, totalDuration } = buildBeatArrangement({
-			sources: oneSource,
-			beats: grid({ count: 20 }),
-			targetSeconds: 2,
+describe("buildBeatArrangement: one clip, one piece", () => {
+	test("every clip appears exactly once before any is reused", () => {
+		const sources = clips({ count: 30, secondsEach: 60 });
+		const { pieces } = buildBeatArrangement({
+			sources,
+			beats: grid({ count: 361 }),
+			beatsPerClip: 5,
 		});
-		expect(pieces.length).toBeGreaterThan(3);
-		for (let i = 1; i < pieces.length; i++) {
-			const previous = pieces[i - 1];
-			expect(pieces[i].startTime).toBe(
+		// The first 30 pieces walk the clips in order.
+		expect(pieces.slice(0, 30).map((piece) => piece.sourceId)).toEqual(
+			sources.map((source) => source.id),
+		);
+	});
+
+	test("30 one-minute clips no longer collapse into the first few", () => {
+		const { pieces } = buildBeatArrangement({
+			sources: clips({ count: 30, secondsEach: 60 }),
+			beats: grid({ count: 361 }),
+			beatsPerClip: 5,
+		});
+		const distinct = new Set(pieces.map((piece) => piece.sourceId));
+		expect(distinct.size).toBe(30);
+	});
+
+	test("pieces are as long as the beat count asks for", () => {
+		const { pieces } = buildBeatArrangement({
+			sources: clips({ count: 4, secondsEach: 60 }),
+			beats: grid({ count: 41 }),
+			beatsPerClip: 5,
+		});
+		// 5 beats of 0.5 s = 2.5 s.
+		for (const piece of pieces.slice(0, 3)) {
+			expect(secs(piece.duration)).toBe(2.5);
+		}
+	});
+
+	test("more beats per clip gives longer pieces, fewer gives shorter", () => {
+		const long = buildBeatArrangement({
+			sources: clips({ count: 4, secondsEach: 60 }),
+			beats: grid({ count: 81 }),
+			beatsPerClip: 10,
+		});
+		const short = buildBeatArrangement({
+			sources: clips({ count: 4, secondsEach: 60 }),
+			beats: grid({ count: 81 }),
+			beatsPerClip: 2,
+		});
+		expect(secs(long.pieces[0].duration)).toBe(5);
+		expect(secs(short.pieces[0].duration)).toBe(1);
+	});
+
+	test("the first piece starts on the first beat", () => {
+		const { pieces } = buildBeatArrangement({
+			sources: clips({ count: 3, secondsEach: 60 }),
+			beats: [
+				{ time: at(1.5), accent: 1 },
+				...grid({ count: 40 }).map((beat) => ({
+					time: addMediaTime({ a: beat.time, b: at(1.5) }),
+					accent: 1,
+				})),
+			],
+			beatsPerClip: 4,
+		});
+		expect(secs(pieces[0].startTime)).toBe(1.5);
+	});
+
+	test("pieces tile the timeline with no gaps and no overlaps", () => {
+		const { pieces } = buildBeatArrangement({
+			sources: clips({ count: 6, secondsEach: 60 }),
+			beats: grid({ count: 61 }),
+			beatsPerClip: 4,
+		});
+		for (let index = 1; index < pieces.length; index++) {
+			const previous = pieces[index - 1];
+			expect(pieces[index].startTime).toBe(
 				addMediaTime({ a: previous.startTime, b: previous.duration }),
 			);
 		}
-		expect(totalDuration).toBeGreaterThan(0);
 	});
 
-	test("the first piece starts on the first beat, not at zero", () => {
-		const { pieces } = buildBeatArrangement({
-			sources: oneSource,
-			beats: grid({ count: 12, startSeconds: 1.25 }),
-			targetSeconds: 2,
-		});
-		expect(secs(pieces[0].startTime)).toBe(1.25);
-	});
-
-	test("a target of about 2 s against 0.5 s beats gives pieces of 2 s", () => {
-		const { pieces } = buildBeatArrangement({
-			sources: oneSource,
-			beats: grid({ count: 20 }),
-			targetSeconds: 2,
-			accentWindow: 0,
-		});
-		// Every piece is 4 beats of 0.5 s.
-		for (const piece of pieces) {
-			expect(secs(piece.duration)).toBe(2);
-		}
-	});
-
-	test("picks the strongest beat nearby instead of the nearest one", () => {
-		// 8 beats of 0.5 s; beat 6 (3.0 s) is a downbeat. Target 2 s from 0 wants
-		// the beat at 2.0 s (index 4); index 5 (2.5 s) is inside a window of 1.
-		const beats = grid({ count: 12, accents: { 5: 2.5 } });
-		const { pieces } = buildBeatArrangement({
-			sources: oneSource,
-			beats,
-			targetSeconds: 2,
-			accentWindow: 1,
-		});
-		// The first cut goes to the accented beat at index 5 (2.5 s), not index 4.
-		expect(secs(pieces[0].duration)).toBe(2.5);
-	});
-
-	test("with no accent window the nearest beat always wins", () => {
-		const beats = grid({ count: 12, accents: { 5: 5 } });
-		const { pieces } = buildBeatArrangement({
-			sources: oneSource,
-			beats,
-			targetSeconds: 2,
-			accentWindow: 0,
-		});
-		expect(secs(pieces[0].duration)).toBe(2);
-	});
-
-	test("lead cuts the piece a little before the beat", () => {
-		const lead = Math.round(0.033 * TICKS_PER_SECOND);
-		const { pieces } = buildBeatArrangement({
-			sources: oneSource,
-			beats: grid({ count: 12 }),
-			targetSeconds: 2,
-			accentWindow: 0,
-			leadTicks: lead,
-		});
-		expect(pieces[0].duration).toBe(subMediaTime({ a: at(2), b: mediaTime({ ticks: lead }) }));
-	});
-
-	test("footage comes from the sources in order and continues inside each", () => {
+	test("a clip shorter than its slot ends early and the next clip follows", () => {
 		const { pieces } = buildBeatArrangement({
 			sources: [
-				{ id: "a", sourceDuration: at(60) },
-				{ id: "b", sourceDuration: at(60) },
+				{ id: "tiny", sourceDuration: at(1) },
+				{ id: "normal", sourceDuration: at(60) },
 			],
-			beats: grid({ count: 40 }),
-			targetSeconds: 2,
-			accentWindow: 0,
+			beats: grid({ count: 41 }),
+			beatsPerClip: 5,
 		});
-		expect(pieces[0].sourceId).toBe("a");
-		expect(secs(pieces[0].trimStart)).toBe(0);
-		expect(secs(pieces[1].trimStart)).toBe(2);
+		// "tiny" can only give 1 s of its 2.5 s slot.
+		expect(pieces[0].sourceId).toBe("tiny");
+		expect(secs(pieces[0].duration)).toBe(1);
+		expect(pieces[1].sourceId).toBe("normal");
+		expect(secs(pieces[1].startTime)).toBe(1);
 	});
 
-	test("moves to the next source when the current one runs out, and wraps around", () => {
+	test("a second pass through the clips shows new footage from each", () => {
 		const { pieces } = buildBeatArrangement({
-			sources: [
-				{ id: "a", sourceDuration: at(3) },
-				{ id: "b", sourceDuration: at(60) },
-			],
-			beats: grid({ count: 20 }),
-			targetSeconds: 2,
-			accentWindow: 0,
+			sources: clips({ count: 2, secondsEach: 60 }),
+			beats: grid({ count: 41 }),
+			beatsPerClip: 2,
 		});
-		expect(pieces[0].sourceId).toBe("a");
-		// The next 2 s piece does not fit in the 1 s left of "a".
-		expect(pieces[1].sourceId).toBe("b");
-		expect(secs(pieces[1].trimStart)).toBe(0);
+		// clip-1, clip-2, clip-1, clip-2 ... and the second clip-1 continues
+		// inside the source instead of replaying its first second.
+		expect(pieces[0].sourceId).toBe("clip-1");
+		expect(pieces[1].sourceId).toBe("clip-2");
+		expect(pieces[2].sourceId).toBe("clip-1");
+		expect(secs(pieces[2].trimStart)).toBe(1);
 	});
 
-	test("a source too short for one piece still gets used from its start", () => {
+	test("a trimStart already on a clip is respected, not ignored", () => {
 		const { pieces } = buildBeatArrangement({
-			sources: [{ id: "tiny", sourceDuration: at(0.5) }],
-			beats: grid({ count: 10 }),
-			targetSeconds: 2,
-			accentWindow: 0,
+			sources: [{ id: "a", sourceDuration: at(60), trimStart: at(10) }],
+			beats: grid({ count: 21 }),
+			beatsPerClip: 2,
 		});
-		expect(pieces.length).toBeGreaterThan(0);
-		expect(secs(pieces[0].trimStart)).toBe(0);
+		expect(secs(pieces[0].trimStart)).toBe(10);
 	});
 
-	test("nothing is arranged without beats or without sources", () => {
-		const empty = buildBeatArrangement({ sources: oneSource, beats: [], targetSeconds: 2 });
-		expect(empty.pieces).toEqual([]);
-		const noSources = buildBeatArrangement({
-			sources: [],
-			beats: grid({ count: 10 }),
-			targetSeconds: 2,
-		});
-		expect(noSources.pieces).toEqual([]);
-		const oneBeat = buildBeatArrangement({
-			sources: oneSource,
-			beats: grid({ count: 1 }),
-			targetSeconds: 2,
-		});
-		expect(oneBeat.pieces).toEqual([]);
+	test("nothing is arranged without enough beats or without clips", () => {
+		expect(
+			buildBeatArrangement({ sources: clips({ count: 2, secondsEach: 60 }), beats: [], beatsPerClip: 4 }).pieces,
+		).toEqual([]);
+		expect(
+			buildBeatArrangement({ sources: [], beats: grid({ count: 40 }), beatsPerClip: 4 }).pieces,
+		).toEqual([]);
+		// 4 beats per clip needs at least 5 beats (one full slot plus a cut).
+		expect(
+			buildBeatArrangement({
+				sources: clips({ count: 2, secondsEach: 60 }),
+				beats: grid({ count: 4 }),
+				beatsPerClip: 4,
+			}).pieces,
+		).toEqual([]);
 	});
 
-	test("a zero source length is skipped rather than looped forever", () => {
+	test("clips whose footage all runs out stop the arrangement instead of looping silence", () => {
 		const { pieces } = buildBeatArrangement({
-			sources: [{ id: "zero", sourceDuration: at(0) }],
-			beats: grid({ count: 10 }),
-			targetSeconds: 2,
+			sources: [{ id: "a", sourceDuration: at(1) }],
+			beats: grid({ count: 81 }),
+			beatsPerClip: 2,
 		});
-		expect(pieces).toEqual([]);
+		// One second of footage, 0.5 s slots: at most two pieces, then it stops.
+		expect(pieces.length).toBeLessThanOrEqual(2);
+		const total = pieces.reduce((sum, piece) => sum + piece.duration, 0);
+		expect(total).toBeLessThanOrEqual(at(1));
+	});
+
+	test("totalDuration equals the end of the last piece", () => {
+		const { pieces, totalDuration } = buildBeatArrangement({
+			sources: clips({ count: 5, secondsEach: 60 }),
+			beats: grid({ count: 41 }),
+			beatsPerClip: 3,
+		});
+		const last = pieces[pieces.length - 1];
+		expect(totalDuration).toBe(addMediaTime({ a: last.startTime, b: last.duration }));
+		expect(subMediaTime({ a: totalDuration, b: last.startTime })).toBe(last.duration);
 	});
 });

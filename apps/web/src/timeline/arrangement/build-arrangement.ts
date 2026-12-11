@@ -3,7 +3,6 @@ import {
 	type MediaTime,
 	mediaTime,
 	subMediaTime,
-	TICKS_PER_SECOND,
 	ZERO_MEDIA_TIME,
 } from "@/wasm";
 
@@ -19,6 +18,8 @@ export interface ArrangementSource {
 	id: string;
 	/** Length of the whole source, so a cut never runs past its end. */
 	sourceDuration: MediaTime;
+	/** Where inside the source this clip already starts (its trimStart). */
+	trimStart?: MediaTime;
 }
 
 /** One piece of one source, placed on the timeline. */
@@ -31,158 +32,109 @@ export interface ArrangementPiece {
 }
 
 export interface BuildBeatArrangementArgs {
+	/** In the order the user picked them; that order becomes the edit order. */
 	sources: ArrangementSource[];
 	/** Ascending. The arrangement ends at the last usable beat. */
 	beats: BeatPoint[];
-	/** Wanted length of one piece, before snapping to a beat. */
-	targetSeconds: number;
 	/**
-	 * Look at this many beats either side of the wanted length and take the one
-	 * with the strongest accent. 0 keeps every cut on the beat nearest the wanted
-	 * length, which is steadier but ignores downbeats.
+	 * How many beats one clip stays on screen. 2 on a 120 BPM song is one second.
+	 * This is the "add beats to make the clip longer" control.
 	 */
-	accentWindow?: number;
+	beatsPerClip: number;
+	/** Start the first piece at the first beat instead of at 0. */
+	startAtFirstBeat?: boolean;
 	/** Cut this many ticks before the beat, as editors do (a beat is heard late). */
 	leadTicks?: number;
 }
 
 export interface BuildBeatArrangementResult {
 	pieces: ArrangementPiece[];
-	/** The piece count and total length, for a message to the user. */
 	totalDuration: MediaTime;
 }
 
 /**
- * Lays a set of clips out so every cut lands on a musical beat.
+ * One clip, one piece: the edit walks the clips in order and gives each its turn
+ * on screen, so every clip appears exactly once before any clip is used again.
+ * (The earlier build cut the footage wherever it ran out, which meant a single
+ * long clip could fill the whole song and the rest never appeared.)
  *
- * The music is the clock: pieces are laid end to end from beat to beat, starting
- * at the first beat, until the beats run out. Footage is taken from the sources
- * in order, each source split into as many pieces as needed, and the pieces
- * restart from the beginning of a source once its end is reached (`loop`), the
- * way a short clip is reused under a long track.
+ * A clip that runs longer than `beatsPerClip` is cut short at the beat; a clip
+ * shorter than that is used to its end and the next clip starts on the following
+ * beat. When the song outlives the clips, the list wraps around and each clip
+ * continues inside itself from where that clip was last left off, so repeated
+ * footage is never the same moments over and over.
  *
- * With `accentWindow` the cut is not simply the beat nearest the wanted length:
- * the strongest beat within that many beats wins. That is what puts cuts on
- * downbeats when the song has them, which is what makes a cut feel deliberate
- * rather than merely on time.
+ * Beats are the clock: the piece length is a whole number of beats, so every cut
+ * lands on the music.
  */
 export function buildBeatArrangement({
 	sources,
 	beats,
-	targetSeconds,
-	accentWindow = 1,
+	beatsPerClip,
+	startAtFirstBeat = true,
 	leadTicks = 0,
 }: BuildBeatArrangementArgs): BuildBeatArrangementResult {
 	const usable = sources.filter((source) => source.sourceDuration > 0);
-	if (usable.length === 0 || beats.length < 2) {
+	const span = Math.max(1, Math.round(beatsPerClip));
+	if (usable.length === 0 || beats.length < span + 1) {
 		return { pieces: [], totalDuration: ZERO_MEDIA_TIME };
 	}
 
-	const targetTicks = Math.max(1, Math.round(targetSeconds * TICKS_PER_SECOND));
 	const lead = mediaTime({ ticks: Math.max(0, Math.round(leadTicks)) });
+	// One cut every `span` beats, starting at the first beat the user can use.
+	const firstBeat = startAtFirstBeat ? beats[0].time : ZERO_MEDIA_TIME;
+	const anchor = Math.max(0, beats.findIndex((beat) => beat.time >= firstBeat));
 
-	// Each cut point is one beat; the accent window decides which of the nearby
-	// beats it actually lands on.
-	const cutPoints: MediaTime[] = [];
-	let index = 1;
-	while (index < beats.length) {
-		const lastCut = cutPoints.length === 0 ? beats[0].time : cutPoints[cutPoints.length - 1];
-		const wanted = addMediaTime({ a: lastCut, b: mediaTime({ ticks: targetTicks }) });
-
-		// The music is only as long as its last beat: a cut beyond it would leave
-		// a stub of a piece hanging past the music.
-		const ceiling = beats[beats.length - 1].time;
-		if (wanted >= ceiling) break;
-
-		const nearest = nearestBeatIndex({ beats, time: wanted, from: index });
-		const chosen = accentWindow > 0
-			? strongestBeatNear({ beats, centre: nearest, radius: accentWindow, from: index })
-			: nearest;
-		const beatTime = beats[chosen].time;
-		cutPoints.push(
-			beatTime > lead ? subMediaTime({ a: beatTime, b: lead }) : beatTime,
-		);
-		index = chosen + 1;
+	const cuts: MediaTime[] = [];
+	for (let index = anchor + span; index < beats.length; index += span) {
+		const beatTime = beats[index].time;
+		cuts.push(beatTime > lead ? subMediaTime({ a: beatTime, b: lead }) : beatTime);
 	}
-	if (cutPoints.length === 0) {
+	if (cuts.length === 0) {
 		return { pieces: [], totalDuration: ZERO_MEDIA_TIME };
+	}
+
+	// How far into each source the next piece should start. Kept per source so a
+	// second pass through the clips shows new footage from each one.
+	const usedBySource = new Map<string, MediaTime>();
+	for (const source of usable) {
+		usedBySource.set(source.id, source.trimStart ?? ZERO_MEDIA_TIME);
 	}
 
 	const pieces: ArrangementPiece[] = [];
-	let cursor = beats[0].time;
-	let sourceIndex = 0;
-	let sourceUsed = ZERO_MEDIA_TIME;
+	let cursor = beats[anchor].time;
 
-	for (const cut of cutPoints) {
-		const duration = subMediaTime({ a: cut, b: cursor });
-		if (duration <= 0) continue;
+	for (const cut of cuts) {
+		const available = subMediaTime({ a: cut, b: cursor });
+		if (available <= 0) continue;
 
-		// Take the piece from the current source; when it runs out, move on and
-		// come back to it from its start next time round.
-		let source = usable[sourceIndex % usable.length];
-		let trimStart = sourceUsed;
-		if (addMediaTime({ a: trimStart, b: duration }) > source.sourceDuration) {
-			sourceIndex++;
-			source = usable[sourceIndex % usable.length];
-			trimStart = ZERO_MEDIA_TIME;
-			sourceUsed = ZERO_MEDIA_TIME;
+		const source = usable[pieces.length % usable.length];
+		const used = usedBySource.get(source.id) ?? ZERO_MEDIA_TIME;
+		const leftInSource = subMediaTime({ a: source.sourceDuration, b: used });
+		// A clip shorter than the slot ends its own piece early; the next clip
+		// starts where this one stopped, so no gap and no frozen frame.
+		const length = leftInSource < available ? leftInSource : available;
+		if (length <= 0) {
+			// This source is used up: wrap to the next one that still has footage,
+			// without leaving a hole in the timeline.
+			const next = usable.find((candidate) => {
+				const candidateUsed = usedBySource.get(candidate.id) ?? ZERO_MEDIA_TIME;
+				return candidate.sourceDuration > candidateUsed;
+			});
+			if (!next) break;
+			usedBySource.set(next.id, next.trimStart ?? ZERO_MEDIA_TIME);
+			continue;
 		}
 
 		pieces.push({
 			sourceId: source.id,
 			startTime: cursor,
-			duration,
-			trimStart,
+			duration: length,
+			trimStart: used,
 		});
-		sourceUsed = addMediaTime({ a: trimStart, b: duration });
-		cursor = cut;
+		usedBySource.set(source.id, addMediaTime({ a: used, b: length }));
+		cursor = addMediaTime({ a: cursor, b: length });
 	}
 
 	return { pieces, totalDuration: cursor };
-}
-
-function nearestBeatIndex({
-	beats,
-	time,
-	from,
-}: {
-	beats: BeatPoint[];
-	time: MediaTime;
-	from: number;
-}): number {
-	let best = from;
-	let bestDistance = Number.POSITIVE_INFINITY;
-	for (let i = from; i < beats.length; i++) {
-		const distance = Math.abs(beats[i].time - time);
-		if (distance < bestDistance) {
-			bestDistance = distance;
-			best = i;
-		}
-		if (beats[i].time > time && distance > bestDistance) break;
-	}
-	return best;
-}
-
-function strongestBeatNear({
-	beats,
-	centre,
-	radius,
-	from,
-}: {
-	beats: BeatPoint[];
-	centre: number;
-	radius: number;
-	from: number;
-}): number {
-	let best = centre;
-	let bestScore = -Number.POSITIVE_INFINITY;
-	for (let i = Math.max(from, centre - radius); i <= Math.min(beats.length - 1, centre + radius); i++) {
-		// Accent first, closeness to the centre as the tie-break.
-		const score = beats[i].accent - 0.01 * Math.abs(i - centre);
-		if (score > bestScore) {
-			bestScore = score;
-			best = i;
-		}
-	}
-	return best;
 }

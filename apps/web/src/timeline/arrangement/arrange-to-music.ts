@@ -6,8 +6,8 @@ import { buildBeatArrangement, type BeatPoint } from "@/timeline/arrangement";
 import type { AudioElement, VideoElement } from "@/timeline";
 import { roundMediaTime, TICKS_PER_SECOND } from "@/wasm";
 
-/** The wanted length of one piece when the user has not said otherwise. */
-const DEFAULT_TARGET_SECONDS = 2.5;
+/** Two beats is about a second at 120 BPM: the length one clip gets by default. */
+const DEFAULT_BEATS_PER_CLIP = 5;
 
 /** Int16 PCM to the float range the detector expects. */
 function toFloatSamples(samples: Int16Array): Float32Array {
@@ -69,12 +69,13 @@ async function detectBeatsOfClip({
 export async function arrangeToMusic({
 	editor,
 	selectedElements,
-	targetSeconds = DEFAULT_TARGET_SECONDS,
+	beatsPerClip = DEFAULT_BEATS_PER_CLIP,
 	fps,
 }: {
 	editor: EditorCore;
 	selectedElements: Array<{ trackId: string; elementId: string }>;
-	targetSeconds?: number;
+	/** How many beats one clip stays on screen; more beats, longer pieces. */
+	beatsPerClip?: number;
 	fps: number;
 }): Promise<void> {
 	const resolved = editor.timeline.getElementsWithTracks({
@@ -131,10 +132,10 @@ export async function arrangeToMusic({
 					element.type === "video" || element.type === "audio"
 						? (element.sourceDuration ?? element.duration)
 						: element.duration,
+				trimStart: element.trimStart,
 			})),
 			beats,
-			targetSeconds,
-			accentWindow: 1,
+			beatsPerClip,
 			leadTicks: Math.round((1 / Math.max(1, fps)) * TICKS_PER_SECOND),
 		});
 		if (arrangement.pieces.length === 0) {
