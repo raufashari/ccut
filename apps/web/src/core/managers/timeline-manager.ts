@@ -18,7 +18,9 @@ import type {
 import { calculateTotalDuration } from "@/timeline";
 import { TimelineDragSource } from "@/timeline/drag-source";
 import { findTrackInSceneTracks } from "@/timeline/track-element-update";
-import { lastFrameMediaTime, type MediaTime, ZERO_MEDIA_TIME } from "@/wasm";
+import { lastFrameMediaTime, addMediaTime, type MediaTime, ZERO_MEDIA_TIME } from "@/wasm";
+import { generateUUID } from "@/utils/id";
+import type { ArrangementPiece } from "@/timeline/arrangement";
 import {
 	canElementBeHidden,
 	canElementHaveAudio,
@@ -1139,6 +1141,57 @@ export class TimelineManager {
 		this.previewOverlay.clear();
 		this.previewTracks = null;
 		this.editor.scenes.updateSceneTracks({ tracks: newTracks });
+		this.notify();
+	}
+
+	/**
+	 * Replaces the main video track with one clip per arrangement piece, in one
+	 * undo step. Overlay and audio tracks are left alone, so the music keeps
+	 * playing under the new cut.
+	 *
+	 * Each piece is a copy of its source clip with the geoemtry the arrangement
+	 * chose: a fresh id, the piece's timeline position and length, and the source
+	 * offset that shows the right part of the footage. Copies are built here
+	 * rather than by splitting the originals because a source is typically used
+	 * many times over (see `buildBeatArrangement`), which splitting cannot express.
+	 */
+	trimToBeatArrangement({
+		pieces,
+		sourceByElementId,
+	}: {
+		pieces: ArrangementPiece[];
+		sourceByElementId: Map<string, TimelineElement>;
+	}): void {
+		const activeScene = this.editor.scenes.getActiveSceneOrNull();
+		if (!activeScene) return;
+		if (pieces.length === 0) return;
+
+		const before = activeScene.tracks;
+		const elements: SceneTracks["main"]["elements"] = [];
+		for (const piece of pieces) {
+			const source = sourceByElementId.get(piece.sourceId);
+			if (!source) continue;
+			// Only video and image clips live on the main track; a source of any
+			// other type cannot be placed there.
+			if (source.type !== "video" && source.type !== "image") continue;
+			elements.push({
+				...source,
+				id: generateUUID(),
+				startTime: piece.startTime,
+				duration: piece.duration,
+				trimStart: addMediaTime({ a: source.trimStart, b: piece.trimStart }),
+				trimEnd: ZERO_MEDIA_TIME,
+			});
+		}
+		if (elements.length === 0) return;
+
+		const after: SceneTracks = {
+			...before,
+			main: { ...before.main, elements },
+		};
+		this.editor.command.execute({
+			command: new TracksSnapshotCommand({ before, after }),
+		});
 		this.notify();
 	}
 }

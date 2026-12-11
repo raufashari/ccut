@@ -2,6 +2,7 @@ import { useEffect, useReducer, useState, type RefObject } from "react";
 import { useEditor } from "@/editor/use-editor";
 import { useCommittedRef } from "@/hooks/use-committed-ref";
 import { useShiftKey } from "@/hooks/use-shift-key";
+import { useAltKey } from "@/hooks/use-alt-key";
 import { useElementSelection } from "@/timeline/hooks/element/use-element-selection";
 import { registerCanceller } from "@/editor/cancel-interaction";
 import {
@@ -10,6 +11,7 @@ import {
 	type ElementInteractionDepsRef,
 } from "@/timeline/controllers/element-interaction-controller";
 import type { SnapPoint } from "@/timeline/snapping";
+import type { TimelineElement } from "@/timeline";
 
 interface UseElementInteractionProps {
 	zoomLevel: number;
@@ -30,6 +32,7 @@ export function useElementInteraction({
 }: UseElementInteractionProps) {
 	const editor = useEditor();
 	const isShiftHeldRef = useShiftKey();
+	const isAltHeldRef = useAltKey();
 	const selection = useElementSelection();
 
 	const deps: ElementInteractionDeps = {
@@ -41,6 +44,7 @@ export function useElementInteraction({
 		},
 		input: {
 			isShiftHeld: () => isShiftHeldRef.current,
+			isAltHeld: () => isAltHeldRef.current,
 		},
 		scene: {
 			getTracks: () => editor.scenes.getActiveScene().tracks,
@@ -58,6 +62,23 @@ export function useElementInteraction({
 		},
 		timeline: {
 			moveElements: (args) => editor.timeline.moveElements(args),
+			previewSlip: (updates) =>
+				editor.timeline.previewElements({
+					updates: updates.map(({ trackId, elementId, patch }) => ({
+						trackId,
+						elementId,
+						updates: patch as Partial<TimelineElement>,
+					})),
+				}),
+			commitSlip: (updates) =>
+				editor.timeline.updateElements({
+					updates: updates.map(({ trackId, elementId, patch }) => ({
+						trackId,
+						elementId,
+						patch: patch as Partial<TimelineElement>,
+					})),
+				}),
+			discardSlipPreview: () => editor.timeline.discardPreview(),
 		},
 		snap: {
 			isEnabled: () => snappingEnabled,

@@ -416,6 +416,20 @@ describe("detectBeats contract", () => {
 		expect(result.beatsSec[result.beatsSec.length - 1]).toBeLessThanOrEqual(60);
 	});
 
+	test("reports one accent per beat, all finite and positive", () => {
+		const truth = constantBeats({ bpm: 120, first: 0.3, until: 30 });
+		const result = detectBeats({
+			samples: synth({ seconds: 30, beatTimes: truth }),
+			sampleRate: SAMPLE_RATE,
+		});
+		if (!result.ok) throw new Error(result.reason);
+		expect(result.accents).toHaveLength(result.beatsSec.length);
+		for (const accent of result.accents) {
+			expect(Number.isFinite(accent)).toBe(true);
+			expect(accent).toBeGreaterThan(0);
+		}
+	});
+
 	test("does not modify the input samples", () => {
 		const truth = constantBeats({ bpm: 120, first: 0.3, until: 20 });
 		const samples = synth({ seconds: 20, beatTimes: truth });

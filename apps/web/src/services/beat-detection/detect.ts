@@ -77,18 +77,28 @@ const MIN_BEATS = 8;
 const PROGRESS_STEPS = 50;
 
 export type BeatDetectionResult =
-	| { ok: true; beatsSec: number[]; bpm: number; confidence: number }
+	| {
+			ok: true;
+			beatsSec: number[];
+			bpm: number;
+			confidence: number;
+			/**
+			 * How hard each beat lands, 1 = an ordinary beat. Same length and
+			 * order as `beatsSec`. Lets a caller pick the strongest beat near a
+			 * wanted cut length instead of taking whichever beat comes first.
+			 */
+			accents: number[];
+	  }
 	| { ok: false; reason: "silent" | "too-short" | "no-beat" | "too-long" };
-
-type DetectionFailure = Extract<BeatDetectionResult, { ok: false }>;
 
 /** Hit detection finds no tempo, so there is no bpm or confidence. */
 export type OnsetDetectionResult =
 	| { ok: true; beatsSec: number[] }
 	| DetectionFailure;
 
-/** The checks both detectors share; null means the audio is fine to analyse. */
-function rejectInput({
+type DetectionFailure = Extract<BeatDetectionResult, { ok: false }>;
+
+/** The checks both detectors share; null means the audio is fine to analyse. */function rejectInput({
 	samples,
 	sampleRate,
 	minSeconds,
@@ -160,9 +170,51 @@ export function detectBeats({
 				(frame * HOP) / sampleRate +
 				(ONSET_BIAS_SEC * ONSET_BIAS_RATE) / sampleRate,
 		),
+		accents: computeBeatAccents({ envelope, frames }),
 		bpm: tempo.bpm,
 		confidence: tempo.strength,
 	};
+}
+
+/**
+ * How hard each beat lands, relative to the song's own ordinary beat.
+ *
+ * The onset envelope already says how much attack happens at each frame; a
+ * tracked beat's accent is the strongest envelope value within a couple of
+ * frames of it (the DP tracker lands near an onset, not exactly on it). Values
+ * are divided by the median accent, so 1 means "an ordinary beat for this song",
+ * 2 means twice the usual attack — the downbeat of a bar, usually. A song whose
+ * beats are all identical gives every beat 1.
+ *
+ * Pure and taken from the envelope the tracker itself used, so it costs one
+ * pass over the beat list and no second decode.
+ */
+export function computeBeatAccents({
+	envelope,
+	frames,
+}: {
+	envelope: Float32Array;
+	frames: number[];
+}): number[] {
+	const radius = 2;
+	const raw = frames.map((frame) => {
+		let peak = 0;
+		for (
+			let k = Math.max(0, Math.round(frame) - radius);
+			k <= Math.min(envelope.length - 1, Math.round(frame) + radius);
+			k++
+		) {
+			if (envelope[k] > peak) peak = envelope[k];
+		}
+		return peak;
+	});
+
+	const sorted = [...raw].sort((a, b) => a - b);
+	const median = sorted[Math.floor(sorted.length / 2)] || 0;
+	if (median <= 0) {
+		return raw.map(() => 1);
+	}
+	return raw.map((value) => Math.round((value / median) * 100) / 100);
 }
 
 /**

@@ -22,6 +22,12 @@ import { computeDropTarget } from "@/timeline/components/drop-target";
 import { getMouseTimeFromClientX } from "@/timeline/drag-utils";
 import { generateUUID } from "@/utils/id";
 import type { SnapPoint } from "@/timeline/snapping";
+import { computeGroupSlip } from "@/timeline/group-slip";
+import { buildResizeMembers } from "@/timeline/controllers/resize-controller";
+import type {
+	GroupResizeMember,
+	GroupResizeUpdate,
+} from "@/timeline/group-resize";
 import type {
 	DropTarget,
 	ElementRef,
@@ -44,6 +50,8 @@ export interface ViewportAdapter {
 
 export interface InputAdapter {
 	isShiftHeld: () => boolean;
+	/** Alt held at mousedown turns a body drag into a slip instead of a move. */
+	isAltHeld: () => boolean;
 }
 
 export interface SceneReader {
@@ -65,6 +73,10 @@ export interface PlaybackReader {
 
 export interface TimelineOps {
 	moveElements: (args: Pick<GroupMoveResult, "moves" | "createTracks">) => void;
+	/** Slip: same shape as a resize update (trims + unchanged geometry). */
+	previewSlip: (updates: GroupResizeUpdate[]) => void;
+	commitSlip: (updates: GroupResizeUpdate[]) => void;
+	discardSlipPreview: () => void;
 }
 
 export interface SnapConfig {
@@ -97,6 +109,8 @@ interface MousedownSnapshot {
 	readonly startElementTime: MediaTime;
 	readonly clickOffsetTime: MediaTime;
 	readonly selectedElements: readonly ElementRef[];
+	/** Alt was held: this gesture slips the footage instead of moving the clip. */
+	readonly slip: boolean;
 }
 
 interface DragProgress {
@@ -115,10 +129,17 @@ interface DragProgress {
 	dropTarget: DropTarget | null;
 }
 
+interface SlipProgress {
+	members: GroupResizeMember[];
+	startX: number;
+	updates: GroupResizeUpdate[] | null;
+}
+
 type Session =
 	| { kind: "idle" }
 	| { kind: "pending"; mousedown: MousedownSnapshot }
-	| { kind: "dragging"; mousedown: MousedownSnapshot; drag: DragProgress };
+	| { kind: "dragging"; mousedown: MousedownSnapshot; drag: DragProgress }
+	| { kind: "slipping"; mousedown: MousedownSnapshot; slip: SlipProgress };
 
 const IDLE_VIEW: ElementDragView = { kind: "idle" };
 
@@ -393,6 +414,7 @@ export class ElementInteractionController {
 					zoomLevel: this.deps.viewport.getZoomLevel(),
 				}),
 				selectedElements,
+				slip: this.deps.input.isAltHeld(),
 			},
 		};
 		this.activate();
@@ -444,6 +466,9 @@ export class ElementInteractionController {
 	}
 
 	private finishSession(): void {
+		if (this.session.kind === "slipping") {
+			this.deps.timeline.discardSlipPreview();
+		}
 		this.session = { kind: "idle" };
 		this.deactivate();
 		this.deps.snap.onChange?.(null);
@@ -526,6 +551,62 @@ export class ElementInteractionController {
 				: null;
 	}
 
+	private beginSlipFromPending({
+		mousedown,
+		clientX,
+	}: {
+		mousedown: MousedownSnapshot;
+		clientX: number;
+	}): void {
+		const members = buildResizeMembers({
+			tracks: this.deps.scene.getTracks(),
+			selectedElements: [...mousedown.selectedElements],
+		});
+		if (members.length === 0) {
+			this.finishSession();
+			return;
+		}
+
+		this.session = {
+			kind: "slipping",
+			mousedown,
+			slip: { members, startX: clientX, updates: null },
+		};
+		this.lastGestureWasDrag = true;
+		this.notify();
+	}
+
+	private updateActiveSlip({
+		slip,
+		clientX,
+	}: {
+		slip: SlipProgress;
+		clientX: number;
+	}): void {
+		const fps = this.deps.scene.getActiveFps();
+		if (!fps) return;
+
+		const deltaTime = mediaTime({
+			ticks: Math.round(
+				((clientX - slip.startX) /
+					(BASE_TIMELINE_PIXELS_PER_SECOND * this.deps.viewport.getZoomLevel())) *
+					TICKS_PER_SECOND,
+			),
+		});
+		const { updates } = computeGroupSlip({
+			members: slip.members,
+			deltaTime,
+			fps,
+		});
+		slip.updates = updates;
+		if (updates.length > 0) {
+			this.deps.timeline.previewSlip(updates);
+		} else {
+			this.deps.timeline.discardSlipPreview();
+		}
+		this.notify();
+	}
+
 	private handleMouseMove = ({ clientX, clientY }: MouseEvent): void => {
 		const scrollContainer = this.deps.viewport.getTracksScrollEl();
 		if (!scrollContainer) return;
@@ -548,6 +629,11 @@ export class ElementInteractionController {
 				clientY,
 				scrollContainer,
 			});
+			return;
+		}
+
+		if (this.session.kind === "slipping") {
+			this.updateActiveSlip({ slip: this.session.slip, clientX });
 		}
 	};
 
@@ -573,6 +659,11 @@ export class ElementInteractionController {
 
 		const fps = this.deps.scene.getActiveFps();
 		if (!fps) return;
+
+		if (mousedown.slip) {
+			this.beginSlipFromPending({ mousedown, clientX });
+			return;
+		}
 
 		const moveGroup = buildMoveGroup({
 			anchorRef: {
@@ -679,6 +770,24 @@ export class ElementInteractionController {
 
 	private handleMouseUp = ({ clientX, clientY }: MouseEvent): void => {
 		if (this.session.kind === "pending") {
+			this.finishSession();
+			return;
+		}
+
+		if (this.session.kind === "slipping") {
+			const { slip } = this.session;
+			this.deps.timeline.discardSlipPreview();
+			// Below the drag threshold it was a click with Alt, not a slip.
+			if (
+				movedPastDragThreshold({
+					current: { x: clientX, y: clientY },
+					origin: this.session.mousedown.origin,
+				}) &&
+				slip.updates &&
+				slip.updates.length > 0
+			) {
+				this.deps.timeline.commitSlip(slip.updates);
+			}
 			this.finishSession();
 			return;
 		}
