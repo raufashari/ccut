@@ -9,13 +9,27 @@ import { roundMediaTime, TICKS_PER_SECOND } from "@/wasm";
 /** Two beats is about a second at 120 BPM: the length one clip gets by default. */
 const DEFAULT_BEATS_PER_CLIP = 5;
 
-/** Int16 PCM to the float range the detector expects. */
-function toFloatSamples(samples: Int16Array): Float32Array {
-	const floats = new Float32Array(samples.length);
-	for (let i = 0; i < samples.length; i++) {
-		floats[i] = samples[i] / 32768;
+/**
+ * Stereo interleaved Int16 (L,R,L,R) to mono float. Both channels are averaged
+ * rather than one being dropped: a track mixed with an instrument hard to one
+ * side would otherwise lose half its attack, and the beat lives in the attack.
+ */
+export function toMonoFloats({
+	samples,
+	frames,
+}: {
+	samples: Int16Array;
+	frames: number;
+}): Float32Array {
+	const mono = new Float32Array(frames);
+	// `frames` is the decoded frame count; `samples` holds two values per frame.
+	const stereo = samples.length >= frames * 2;
+	for (let i = 0; i < frames; i++) {
+		const left = samples[i * 2] ?? 0;
+		const right = stereo ? (samples[i * 2 + 1] ?? left) : left;
+		mono[i] = (left + right) / 2 / 32768;
 	}
-	return floats;
+	return mono;
 }
 
 /**
@@ -39,8 +53,11 @@ async function detectBeatsOfClip({
 		return null;
 	}
 	const result = await beatDetectionService.detect({
-		// Separation hands out Int16 PCM; the detector wants floats in [-1, 1].
-		samples: toFloatSamples(decoded.samples),
+		// Separation hands out STEREO Int16 PCM (interleaved L,R,L,R), the detector
+		// wants mono floats in [-1, 1]. Handing it the interleaved buffer would feed
+		// alternating channels as if they were consecutive samples, which destroys
+		// the onset envelope and reports "no beat" on tracks that clearly have one.
+		samples: toMonoFloats({ samples: decoded.samples, frames: decoded.frames }),
 		sampleRate: decoded.sampleRate,
 	});
 	if (!result.ok) {
