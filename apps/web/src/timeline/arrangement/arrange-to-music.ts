@@ -82,19 +82,29 @@ export async function arrangeToMusic({
 	});
 	const mediaAssets = editor.media.getAssets();
 
-	const audioClips = resolved.filter(
+	// The music is taken from the timeline, not from the selection: the user is
+	// picking the footage to cut, and asking them to also tick the music (which
+	// may be far down another track) is work for no reason. A selected audio
+	// clip still wins if there is one.
+	const audioInSelection = resolved.filter(
 		({ element }) => element.type === "audio" && element.sourceType === "upload",
 	);
-	const musicEntry = audioClips.find(
-		({ element }) => element.type === "audio" && element.sourceType === "upload",
-	);
-	if (!musicEntry) {
-		toast.error("Select an uploaded audio clip as the music first");
+	const audioOnTimeline = editor.scenes
+		.getActiveScene()
+		.tracks.audio.flatMap((track) =>
+			track.elements
+				.filter((element) => element.type === "audio")
+				.map((element) => ({ track, element })),
+		)
+		.filter(({ element }) => element.sourceType === "upload");
+	const musicEntry = audioInSelection[0] ?? audioOnTimeline[0];
+	if (!musicEntry || musicEntry.element.type !== "audio") {
+		toast.error("Add an uploaded audio clip to the timeline as the music first");
 		return;
 	}
 	const music = musicEntry.element;
-	if (music.type !== "audio" || music.sourceType !== "upload") {
-		toast.error("Select an uploaded audio clip as the music first");
+	if (music.sourceType !== "upload") {
+		toast.error("The music must be an uploaded audio file, not a library sound");
 		return;
 	}
 	const musicAsset = mediaAssets.find((asset) => asset.id === music.mediaId) ?? null;

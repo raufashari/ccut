@@ -51,7 +51,6 @@ import { GraphEditorPopover } from "./graph-editor/popover";
 import { KeyframeCurveMenu } from "./keyframe-curve-menu";
 import { AutoHitsButton } from "./auto-hits-button";
 import { AutoCutButton } from "./auto-cut-button";
-import { CutOnBeatButton } from "./cut-on-beat-button";
 import { KeyframeToolbarGroup } from "./keyframe-toolbar-group";
 import { ToolbarButton } from "./toolbar-button";
 import { PopoverTrigger } from "@/components/ui/popover";
@@ -217,8 +216,6 @@ function ToolbarLeftSection() {
 				<AutoHitsButton />
 
 				<AutoCutButton />
-
-				<CutOnBeatButton />
 
 				<KeyframeToolbarGroup />
 
