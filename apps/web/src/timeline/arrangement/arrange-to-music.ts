@@ -4,10 +4,57 @@ import { decodeElementForSeparation } from "@/media/stem-audio";
 import { beatDetectionService } from "@/services/beat-detection/service";
 import { buildBeatArrangement, type BeatPoint } from "@/timeline/arrangement";
 import type { AudioElement, VideoElement } from "@/timeline";
-import { roundMediaTime, TICKS_PER_SECOND } from "@/wasm";
+import { roundMediaTime, TICKS_PER_SECOND, type MediaTime } from "@/wasm";
 
 /** Two beats is about a second at 120 BPM: the length one clip gets by default. */
 const DEFAULT_BEATS_PER_CLIP = 5;
+
+/**
+ * When no beat can be found (music without drums: orchestral, cinematic, pads),
+ * the cut still has to be automatic — the user must not have to type a tempo.
+ * An even grid at this tempo gives evenly spaced pieces, which is how an editor
+ * cuts that kind of music anyway. The tempo is a sane middle so the pieces feel
+ * musical rather than arbitrary.
+ */
+const FALLBACK_BPM = 110;
+
+/** How long the music is, in ticks, so a fallback grid can be built over it. */
+function musicDurationTicks({
+	element,
+	mediaAsset,
+}: {
+	element: AudioElement | VideoElement;
+	mediaAsset: Parameters<typeof decodeElementForSeparation>[0]["mediaAsset"];
+}): MediaTime {
+	const fromAsset = mediaAsset?.duration;
+	if (typeof fromAsset === "number" && Number.isFinite(fromAsset) && fromAsset > 0) {
+		return roundMediaTime({ time: fromAsset * TICKS_PER_SECOND });
+	}
+	return element.sourceDuration ?? element.duration;
+}
+
+/**
+ * An even grid across the music: one point every 60/FALLBACK_BPM seconds, all
+ * with an equal accent so the arrangement never plays favourites.
+ */
+export function buildGridBeats({
+	durationTicks,
+	bpm = FALLBACK_BPM,
+}: {
+	durationTicks: MediaTime;
+	bpm?: number;
+}): BeatPoint[] {
+	const periodTicks = (60 / bpm) * TICKS_PER_SECOND;
+	if (!Number.isFinite(periodTicks) || periodTicks < 1) return [];
+	const beats: BeatPoint[] = [];
+	// 30 min at 400 BPM is 12000; the cap only stops a runaway loop.
+	for (let index = 0; beats.length < 20000; index++) {
+		const time = roundMediaTime({ time: index * periodTicks });
+		if (time >= durationTicks) break;
+		beats.push({ time, accent: 1 });
+	}
+	return beats;
+}
 
 /**
  * Stereo interleaved Int16 (L,R,L,R) to mono float. Both channels are averaged
@@ -42,7 +89,7 @@ async function detectBeatsOfClip({
 }: {
 	element: AudioElement | VideoElement;
 	mediaAsset: Parameters<typeof decodeElementForSeparation>[0]["mediaAsset"];
-}): Promise<BeatPoint[] | null> {
+}): Promise<{ beats: BeatPoint[]; bpm: number } | null> {
 	const decoded = await decodeElementForSeparation({ element, mediaAsset });
 	if (!decoded.ok) {
 		toast.error(
@@ -61,17 +108,41 @@ async function detectBeatsOfClip({
 		sampleRate: decoded.sampleRate,
 	});
 	if (!result.ok) {
-		toast.error("No beat found in that track");
-		return null;
+		// A hard failure (unreadable, too long) cannot be rescued. "no-beat" can:
+		// music without drums gets an even grid, so the cut still happens without
+		// the user typing a tempo.
+		if (result.reason !== "no-beat") {
+			toast.error(
+				result.reason === "too-long"
+					? "That track is too long to analyse"
+					: result.reason === "silent" || result.reason === "too-short"
+						? "That track is too quiet or too short to analyse"
+						: "Could not read the audio of that clip",
+			);
+			return null;
+		}
+		const durationTicks = musicDurationTicks({ element, mediaAsset });
+		const grid = buildGridBeats({ durationTicks });
+		if (grid.length < 2) {
+			toast.error("That track is too short to arrange anything");
+			return null;
+		}
+		toast.info(
+			`Lagu ini tanpa ketukan yang bisa dideteksi (musik tanpa drum). Dipotong rata pada ${FALLBACK_BPM} BPM secara otomatis.`,
+		);
+		return { beats: grid, bpm: FALLBACK_BPM };
 	}
 
 	// Accents come from the same envelope pass, so pair them by index here rather
 	// than storing them on the project (see TAHAP2-AKSEN-SELESAI.md).
 	const accents = result.accents ?? result.beatsSec.map(() => 1);
-	return result.beatsSec.map((seconds, index) => ({
-		time: roundMediaTime({ time: seconds * TICKS_PER_SECOND }),
-		accent: accents[index] ?? 1,
-	}));
+	return {
+		beats: result.beatsSec.map((seconds, index) => ({
+			time: roundMediaTime({ time: seconds * TICKS_PER_SECOND }),
+			accent: accents[index] ?? 1,
+		})),
+		bpm: result.bpm,
+	};
 }
 
 /**
@@ -94,7 +165,7 @@ export async function arrangeToMusic({
 	/** How many beats one clip stays on screen; more beats, longer pieces. */
 	beatsPerClip?: number;
 	fps: number;
-}): Promise<void> {
+}): Promise<{ bpm: number; pieces: number } | null> {
 	const resolved = editor.timeline.getElementsWithTracks({
 		elements: selectedElements,
 	});
@@ -118,12 +189,12 @@ export async function arrangeToMusic({
 	const musicEntry = audioInSelection[0] ?? audioOnTimeline[0];
 	if (!musicEntry || musicEntry.element.type !== "audio") {
 		toast.error("Add an uploaded audio clip to the timeline as the music first");
-		return;
+		return null;
 	}
 	const music = musicEntry.element;
 	if (music.sourceType !== "upload") {
 		toast.error("The music must be an uploaded audio file, not a library sound");
-		return;
+		return null;
 	}
 	const musicAsset = mediaAssets.find((asset) => asset.id === music.mediaId) ?? null;
 
@@ -134,13 +205,14 @@ export async function arrangeToMusic({
 	});
 	if (sources.length === 0) {
 		toast.error("Select the clips to cut into pieces as well");
-		return;
+		return null;
 	}
 
 	const toastId = toast.loading("Listening to the music...");
 	try {
-		const beats = await detectBeatsOfClip({ element: music, mediaAsset: musicAsset });
-		if (!beats) return;
+		const detected = await detectBeatsOfClip({ element: music, mediaAsset: musicAsset });
+		if (!detected) return null;
+		const beats = detected.beats;
 
 		const arrangement = buildBeatArrangement({
 			sources: sources.map(({ element }) => ({
@@ -157,7 +229,7 @@ export async function arrangeToMusic({
 		});
 		if (arrangement.pieces.length === 0) {
 			toast.error("Not enough beats to arrange anything");
-			return;
+			return null;
 		}
 
 		editor.timeline.trimToBeatArrangement({
@@ -167,9 +239,11 @@ export async function arrangeToMusic({
 		toast.success(
 			`Cut into ${arrangement.pieces.length} pieces on the music's beats`,
 		);
+		return { bpm: detected.bpm, pieces: arrangement.pieces.length };
 	} catch (error) {
 		console.error("Arranging to the music failed:", error);
 		toast.error("Could not arrange to the music");
+		return null;
 	} finally {
 		toast.dismiss(toastId);
 	}
