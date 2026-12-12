@@ -147,6 +147,12 @@ export function detectBeats({
 		sampleRate,
 	});
 	const tempo = estimateTempo({ envelope, framesPerSecond: sampleRate / HOP });
+	// The gate stays strict on purpose. Lowering it made "Heroic Victory" (a pad
+	// with no percussion) report 110 BPM at strength 0.066, which is inside the
+	// range that pure noise occupies -- 13 tests prove that noise, speech and
+	// beatless pads must be refused. A wrong grid that *looks* confident is worse
+	// than an honest "no beat": it cuts on arbitrary frames. Music without
+	// percussion needs a manual tempo, not a looser detector.
 	if (
 		!tempo ||
 		!Number.isFinite(tempo.lag) ||
